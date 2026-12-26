@@ -1,0 +1,431 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: build.gradle.kts
+        run: |
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'ALESTIA_SON'
+          plugins {
+              id("com.android.application") version "8.7.3"
+              id("org.jetbrains.kotlin.android") version "2.0.21"
+          }
+          android {
+              namespace = "app.alestia"
+              compileSdk = 35
+              defaultConfig { applicationId = "app.alestia"; minSdk = 29; targetSdk = 35; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { implementation("com.squareup.okhttp3:okhttp:4.12.0") }
+          ALESTIA_SON
+      - name: settings.gradle.kts
+        run: |
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'ALESTIA_SON'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ALESTIA"
+          ALESTIA_SON
+      - name: src/main/AndroidManifest.xml
+        run: |
+          mkdir -p "$(dirname 'src/main/AndroidManifest.xml')"
+          cat > 'src/main/AndroidManifest.xml' <<'ALESTIA_SON'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <queries><package android:name="com.google.android.youtube"/></queries>
+            <application android:label="ALESTİA" android:icon="@drawable/icon" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".LiveService" android:foregroundServiceType="mediaProjection" android:exported="false"/>
+            </application>
+          </manifest>
+          ALESTIA_SON
+      - name: src/main/java/app/alestia/LiveService.kt
+        run: |
+          mkdir -p "$(dirname 'src/main/java/app/alestia/LiveService.kt')"
+          cat > 'src/main/java/app/alestia/LiveService.kt' <<'ALESTIA_SON'
+          package app.alestia
+
+          import android.annotation.SuppressLint
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.media.*
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.util.Base64
+          import android.view.*
+          import android.widget.*
+          import okhttp3.*
+          import okio.ByteString
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.concurrent.LinkedBlockingQueue
+          import java.util.concurrent.TimeUnit
+          import kotlin.math.abs
+
+          class LiveService : Service() {
+              private val ui = Handler(Looper.getMainLooper())
+              private val http = OkHttpClient.Builder().pingInterval(15, TimeUnit.SECONDS).build()
+              private val queue = LinkedBlockingQueue<ByteArray>()
+              private var projection: MediaProjection? = null
+              private var recorder: AudioRecord? = null
+              @Volatile private var socket: WebSocket? = null
+              @Volatile private var ready = false
+              @Volatile private var running = false
+              @Volatile private var alive = true
+              @Volatile private var gain = 1f
+              @Volatile private var lastOut = 0L
+              @Volatile private var lastSound = 0L
+              private var retries = 0
+              private var root: LinearLayout? = null
+              private lateinit var status: TextView
+              private lateinit var toggle: TextView
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, id: Int): Int {
+                  if (intent == null) { stopSelf(); return START_NOT_STICKY }
+                  if (intent.action == "quit") { stopSelf(); return START_NOT_STICKY }
+                  if (projection != null) return START_NOT_STICKY
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("a", "ALESTİA", NotificationManager.IMPORTANCE_LOW))
+                  val quit = PendingIntent.getService(this, 0, Intent(this, LiveService::class.java).setAction("quit"), PendingIntent.FLAG_IMMUTABLE)
+                  startForeground(1, Notification.Builder(this, "a").setSmallIcon(R.drawable.icon).setContentTitle("ALESTİA açık")
+                      .addAction(Notification.Action.Builder(null, "Kapat", quit).build()).build(),
+                      ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  @Suppress("DEPRECATION")
+                  val data = intent.getParcelableExtra<Intent>("data")!!
+                  projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(intent.getIntExtra("code", 0), data)
+                  projection!!.registerCallback(object : MediaProjection.Callback() { override fun onStop() = stopSelf() }, ui)
+                  try { startAudio(); popup(); watchdog() }
+                  catch (e: Exception) { Toast.makeText(this, "Başlatılamadı: ${e.message}", Toast.LENGTH_LONG).show(); stopSelf() }
+                  return START_NOT_STICKY
+              }
+
+              @SuppressLint("MissingPermission")
+              private fun startAudio() {
+                  val capture = AudioPlaybackCaptureConfiguration.Builder(projection!!)
+                      .addMatchingUsage(AudioAttributes.USAGE_MEDIA).excludeUid(Process.myUid()).build()
+                  val rec = AudioRecord.Builder().setAudioPlaybackCaptureConfig(capture)
+                      .setAudioFormat(AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                          .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+                      .setBufferSizeInBytes(32000).build()
+                  recorder = rec
+                  rec.startRecording()
+                  Thread {
+                      val buf = ByteArray(3200)
+                      while (alive) {
+                          val n = rec.read(buf, 0, buf.size)
+                          if (n <= 0) { Thread.sleep(20); continue }
+                          if ((0 until n - 1 step 2).any { abs(buf[it + 1].toInt()) > 2 }) lastSound = SystemClock.elapsedRealtime()
+                          val ws = socket
+                          if (running && ready && ws != null && ws.queueSize() < 200_000) ws.send(JSONObject().put("realtimeInput",
+                              JSONObject().put("audio", JSONObject().put("mimeType", "audio/pcm;rate=16000")
+                                  .put("data", Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)))).toString())
+                      }
+                      rec.release()
+                  }.start()
+                  Thread {
+                      var track: AudioTrack? = null
+                      while (alive) {
+                          val pcm = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                          for (i in 0 until pcm.size - 1 step 2) {
+                              val s = (pcm[i].toInt() and 255) or (pcm[i + 1].toInt() shl 8)
+                              val v = (s * gain).toInt().coerceIn(-32768, 32767)
+                              pcm[i] = v.toByte(); pcm[i + 1] = (v shr 8).toByte()
+                          }
+                          if (track == null || track.state != AudioTrack.STATE_INITIALIZED) track = newTrack()
+                          if (track.write(pcm, 0, pcm.size) < 0) { track.release(); track = null }
+                      }
+                      track?.release()
+                  }.start()
+              }
+
+              private fun newTrack() = AudioTrack.Builder()
+                  .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                  .setAudioFormat(AudioFormat.Builder().setSampleRate(24000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                  .setBufferSizeInBytes(48000).build().apply { play() }
+
+              private fun connect() {
+                  disconnect()
+                  if (!running) return
+                  lastOut = SystemClock.elapsedRealtime()
+                  say("Bağlanıyor…")
+                  val p = getSharedPreferences("a", MODE_PRIVATE)
+                  val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" + p.getString("key", "")
+                  socket = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+                      override fun onOpen(ws: WebSocket, response: Response) {
+                          val config = JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
+                              .put("translationConfig", JSONObject().put("targetLanguageCode", p.getString("code", "tr")).put("echoTargetLanguage", false))
+                          ws.send(JSONObject().put("setup", JSONObject().put("model", "models/" + p.getString("model", ""))
+                              .put("generationConfig", config)).toString())
+                      }
+                      override fun onMessage(ws: WebSocket, text: String) = handle(ws, text)
+                      override fun onMessage(ws: WebSocket, bytes: ByteString) = handle(ws, bytes.utf8())
+                      override fun onClosing(ws: WebSocket, code: Int, reason: String) { ws.close(1000, null); lost(ws, reason) }
+                      override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) = lost(ws, response?.message ?: t.message ?: "")
+                  })
+              }
+
+              private fun handle(ws: WebSocket, text: String) {
+                  if (ws !== socket) return
+                  val m = JSONObject(text)
+                  if (m.has("setupComplete")) { ready = true; say("Çeviriyor") }
+                  if (m.has("goAway")) ui.post { if (ws === socket) connect() }
+                  val parts = m.optJSONObject("serverContent")?.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
+                  for (i in 0 until parts.length()) {
+                      val data = parts.getJSONObject(i).optJSONObject("inlineData")?.optString("data") ?: continue
+                      queue.offer(Base64.decode(data, Base64.DEFAULT))
+                      lastOut = SystemClock.elapsedRealtime(); retries = 0
+                  }
+              }
+
+              private fun lost(ws: WebSocket, why: String) {
+                  ui.post {
+                      if (ws !== socket || !running) return@post
+                      socket = null; ready = false
+                      if (++retries > 5) { setRunning(false); say("Hata: ${why.take(120)}") }
+                      else { say("Yeniden bağlanıyor…"); ui.postDelayed({ if (running && socket == null) connect() }, 1500L * retries) }
+                  }
+              }
+
+              private fun disconnect() { ready = false; val old = socket; socket = null; old?.cancel(); queue.clear() }
+
+              private fun setRunning(on: Boolean) {
+                  running = on; retries = 0
+                  toggle.text = if (on) "■ Durdur" else "▶ Başlat"
+                  if (on) connect() else { disconnect(); say("Durdu") }
+              }
+
+              private fun say(t: String) { ui.post { if (alive) status.text = t } }
+
+              private fun watchdog() {
+                  ui.postDelayed(object : Runnable {
+                      override fun run() {
+                          val now = SystemClock.elapsedRealtime()
+                          if (running && ready) {
+                              if (now - lastSound > 8000) say("YouTube’dan ses gelmiyor")
+                              else if (now - lastOut > 20000) connect()
+                              else say("Çeviriyor")
+                          }
+                          ui.postDelayed(this, 3000)
+                      }
+                  }, 3000)
+              }
+
+              @SuppressLint("ClickableViewAccessibility")
+              private fun popup() {
+                  val wm = getSystemService(WindowManager::class.java)
+                  val lp = WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
+                  lp.gravity = Gravity.TOP or Gravity.START; lp.x = dp(8); lp.y = dp(90)
+                  val view = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(8))
+                      background = box(0xF21E1B4B, 0xF25B21B6)
+                  }
+                  fun label(t: String, size: Float = 12f) = TextView(this).apply { text = t; textSize = size; setTextColor(Color.WHITE) }
+                  fun chip(t: String, a: Long, b: Long, tap: () -> Unit) = label(t, 14f).apply {
+                      gravity = Gravity.CENTER; background = box(a, b); setPadding(dp(12), dp(9), dp(12), dp(9)); setOnClickListener { tap() }
+                  }
+                  fun slider(name: String, max: Int, now: Int, set: (Int) -> Unit) {
+                      panel.addView(label(name))
+                      panel.addView(SeekBar(this).apply {
+                          this.max = max; progress = now
+                          setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                              override fun onProgressChanged(s: SeekBar?, v: Int, user: Boolean) { if (user) set(v) }
+                              override fun onStartTrackingTouch(s: SeekBar?) {}
+                              override fun onStopTrackingTouch(s: SeekBar?) {}
+                          })
+                      }, LinearLayout.LayoutParams(dp(220), dp(32)))
+                  }
+                  val bubble = label("A", 22f).apply {
+                      gravity = Gravity.CENTER; background = box(0xFFEC4899, 0xFF7C3AED, 0xFF06B6D4, radius = 26)
+                  }
+                  fun small(min: Boolean) {
+                      panel.visibility = if (min) View.GONE else View.VISIBLE
+                      bubble.visibility = if (min) View.VISIBLE else View.GONE
+                  }
+                  status = label("Hazır")
+                  toggle = chip("▶ Başlat", 0xFF10B981, 0xFF06B6D4) { setRunning(!running) }
+                  val row = LinearLayout(this)
+                  row.addView(toggle)
+                  row.addView(chip("↻ Ses", 0xFFF59E0B, 0xFFEF4444) { retries = 0; if (running) connect() else setRunning(true) })
+                  row.addView(chip("—", 0x44FFFFFF, 0x44FFFFFF) { small(true) })
+                  row.addView(chip("✕", 0x44FFFFFF, 0x44FFFFFF) { stopSelf() })
+                  panel.addView(row); panel.addView(status)
+                  slider("Çeviri sesi (güçlendirme)", 400, 100) { gain = it / 100f }
+                  val am = getSystemService(AudioManager::class.java)
+                  slider("YouTube / medya sesi", am.getStreamMaxVolume(AudioManager.STREAM_MUSIC), am.getStreamVolume(AudioManager.STREAM_MUSIC)) {
+                      am.setStreamVolume(AudioManager.STREAM_MUSIC, it, 0)
+                  }
+                  view.addView(bubble, LinearLayout.LayoutParams(dp(52), dp(52))); view.addView(panel)
+                  var x = 0f; var y = 0f; var ox = 0; var oy = 0
+                  val drag = View.OnTouchListener { v, e ->
+                      if (e.action == MotionEvent.ACTION_DOWN) { x = e.rawX; y = e.rawY; ox = lp.x; oy = lp.y }
+                      if (e.action == MotionEvent.ACTION_MOVE) {
+                          lp.x = ox + (e.rawX - x).toInt(); lp.y = oy + (e.rawY - y).toInt(); wm.updateViewLayout(view, lp)
+                      }
+                      if (e.action == MotionEvent.ACTION_UP && v === bubble && abs(e.rawX - x) + abs(e.rawY - y) < dp(10)) small(false)
+                      true
+                  }
+                  bubble.setOnTouchListener(drag); status.setOnTouchListener(drag)
+                  small(false); wm.addView(view, lp); root = view
+              }
+
+              override fun onDestroy() {
+                  alive = false; running = false
+                  ui.removeCallbacksAndMessages(null)
+                  disconnect()
+                  runCatching { recorder?.stop() }
+                  root?.let { getSystemService(WindowManager::class.java).removeView(it) }
+                  projection?.stop()
+                  super.onDestroy()
+              }
+          }
+          ALESTIA_SON
+      - name: src/main/java/app/alestia/MainActivity.kt
+        run: |
+          mkdir -p "$(dirname 'src/main/java/app/alestia/MainActivity.kt')"
+          cat > 'src/main/java/app/alestia/MainActivity.kt' <<'ALESTIA_SON'
+          package app.alestia
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionConfig
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          fun Context.dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+          fun Context.box(vararg colors: Long, radius: Int = 18) = GradientDrawable(
+              GradientDrawable.Orientation.TL_BR, colors.map { it.toInt() }.toIntArray()
+          ).apply { cornerRadius = dp(radius).toFloat() }
+
+          class MainActivity : Activity() {
+              private val langs = listOf("Türkçe" to "tr", "English" to "en", "Deutsch" to "de", "Français" to "fr",
+                  "Español" to "es", "العربية" to "ar", "Русский" to "ru", "Azərbaycanca" to "az", "فارسی" to "fa")
+              private lateinit var key: EditText
+              private lateinit var model: EditText
+              private lateinit var lang: Spinner
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  val prefs = getSharedPreferences("a", MODE_PRIVATE)
+                  val page = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(24), dp(40), dp(24), dp(24))
+                  }
+                  fun text(t: String, size: Float) = TextView(this).apply {
+                      text = t; textSize = size; setTextColor(Color.WHITE); setPadding(0, dp(14), 0, dp(6))
+                      page.addView(this)
+                  }
+                  fun input(value: String) = EditText(this).apply {
+                      setText(value); setSingleLine(); setTextColor(Color.WHITE)
+                      background = box(0x33FFFFFF, 0x22FFFFFF); setPadding(dp(16), dp(14), dp(16), dp(14))
+                      page.addView(this)
+                  }
+                  text("ALESTİA", 44f).apply { paint.isFakeBoldText = true; gravity = Gravity.CENTER }
+                  text("YouTube’u kendi dilinde dinle", 16f).gravity = Gravity.CENTER
+                  text("Gemini API anahtarı", 14f)
+                  key = input(prefs.getString("key", "")!!)
+                  key.inputType = 0x81
+                  text("Model", 14f)
+                  model = input(prefs.getString("model", "gemini-4-live-translate")!!)
+                  text("Çeviri dili", 14f)
+                  lang = Spinner(this).apply {
+                      adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, langs.map { it.first })
+                      setSelection(prefs.getInt("lang", 0))
+                      background = box(0xFF5B21B6, 0xFF7C3AED)
+                      setPadding(dp(8), dp(8), dp(8), dp(8))
+                  }
+                  page.addView(lang)
+                  page.addView(Button(this).apply {
+                      text = "Balonu aç ve YouTube’a git"; isAllCaps = false; textSize = 17f; setTextColor(Color.WHITE)
+                      background = box(0xFFEC4899, 0xFFF59E0B, radius = 30)
+                      setOnClickListener { begin() }
+                  }, LinearLayout.LayoutParams(-1, dp(60)).apply { topMargin = dp(28) })
+                  setContentView(ScrollView(this).apply {
+                      background = box(0xFF1E1B4B, 0xFF4C1D95, 0xFF0E7490, radius = 0)
+                      fitsSystemWindows = true; isFillViewport = true; addView(page)
+                  })
+              }
+
+              private fun begin() {
+                  if (key.text.isBlank()) { key.error = "Anahtarı gir"; return }
+                  getSharedPreferences("a", MODE_PRIVATE).edit()
+                      .putString("key", key.text.toString().trim()).putString("model", model.text.toString().trim())
+                      .putString("code", langs[lang.selectedItemPosition].second)
+                      .putInt("lang", lang.selectedItemPosition).apply()
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "“Diğer uygulamaların üzerinde göster” iznini aç, sonra geri dön", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      return
+                  }
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      val list = mutableListOf(Manifest.permission.RECORD_AUDIO)
+                      if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
+                      requestPermissions(list.toTypedArray(), 1); return
+                  }
+                  val m = getSystemService(MediaProjectionManager::class.java)
+                  val ask = if (Build.VERSION.SDK_INT >= 34)
+                      m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                  else m.createScreenCaptureIntent()
+                  startActivityForResult(ask, 2)
+              }
+
+              override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) begin()
+                  else Toast.makeText(this, "Ses izni gerekli (Ayarlar > Uygulamalar > ALESTİA)", Toast.LENGTH_LONG).show()
+              }
+
+              @Deprecated("Deprecated")
+              override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+                  if (request != 2 || result != RESULT_OK || data == null) return
+                  startForegroundService(Intent(this, LiveService::class.java).putExtra("code", result).putExtra("data", data))
+                  packageManager.getLaunchIntentForPackage("com.google.android.youtube")?.let { startActivity(it) }
+              }
+          }
+          ALESTIA_SON
+      - name: src/main/res/drawable/icon.xml
+        run: |
+          mkdir -p "$(dirname 'src/main/res/drawable/icon.xml')"
+          cat > 'src/main/res/drawable/icon.xml' <<'ALESTIA_SON'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+            <path android:fillColor="#6D28D9" android:pathData="M24,2a22,22 0,1 0,0.1 0z"/>
+            <path android:fillColor="#FFFFFF" android:pathData="M21,11h6l9,26h-6l-2,-6h-8l-2,6h-6zM22,26h4l-2,-7z"/>
+          </vector>
+          ALESTIA_SON
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: { name: ALESTIA-apk, path: build/outputs/apk/debug/*.apk }
